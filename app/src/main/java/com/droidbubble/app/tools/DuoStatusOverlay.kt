@@ -12,10 +12,16 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.telephony.TelephonyManager
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyDisplayInfo
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Path
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,16 +46,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
- * Compact iPhone Duo-style status indicator for the top-right corner when the system status bar is hidden:
- * - Top center: battery percentage integer
- * - Left & right split ring: battery progress (0..50% bottom-to-top left arc, 50..100% top-to-bottom right arc)
- * - Center: Wi-Fi 3-arc + dot icon
- * - Bottom arc: 4 circular dots representing cellular signal strength (0..4)
+ * iOS-style status row for the top-right corner when the system status bar is hidden:
+ * signal dots, then Wi-Fi icon (or 5G/4G/... on mobile data, nothing when offline), then battery.
  */
 @Composable
 fun DuoStatusOverlay(
@@ -102,165 +102,175 @@ fun DuoStatusOverlay(
         }
     }
 
+    var displayLabel by remember { mutableStateOf<String?>(null) }
+    var dataSubId by remember { mutableIntStateOf(SubscriptionManager.getDefaultDataSubscriptionId()) }
+
+    DisposableEffect(context, dataSubId) {
+        var tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+        if (SubscriptionManager.isValidSubscriptionId(dataSubId)) {
+            tm = tm?.createForSubscriptionId(dataSubId)
+        }
+        var callback: TelephonyCallback? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val cb = object : TelephonyCallback(), TelephonyCallback.DisplayInfoListener {
+                override fun onDisplayInfoChanged(info: TelephonyDisplayInfo) {
+                    displayLabel = networkLabel(info)
+                }
+            }
+            runCatching {
+                tm?.registerTelephonyCallback(context.mainExecutor, cb)
+                callback = cb
+            }
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                callback?.let { runCatching { tm?.unregisterTelephonyCallback(it) } }
+            }
+            displayLabel = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (isActive) {
             isWifiConnected = readWifiConnected(context)
             mobileDataLabel = readMobileDataLabel(context)
             signalBars = readSignalBars(context)
+            dataSubId = SubscriptionManager.getDefaultDataSubscriptionId()
             delay(3000L)
         }
     }
 
-    val activeBatteryColor = when {
-        isCharging -> Color(0xFF30D158)
-        batteryPct <= 15 -> Color(0xFFFF453A)
-        else -> Color.White
-    }
-    val trackColor = Color.White.copy(alpha = 0.28f)
+    val batteryColor = if (!isCharging && batteryPct <= 15) Color(0xFFFF453A) else Color.White
+    val dimColor = Color.White.copy(alpha = 0.35f)
+    val gap = (6f * scale).dp
 
-    Box(
-        modifier = modifier.size(sizeDp.dp),
-        contentAlignment = Alignment.Center
+    Row(
+        modifier = modifier.height((18f * scale).dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-            val cx = w / 2f
-            val cy = h / 2f
-            val ringStroke = (2.6f * scale).dp.toPx()
-            val ringInset = ringStroke / 2f + (1f * scale).dp.toPx()
-            val arcSize = Size(w - ringInset * 2f, h - ringInset * 2f)
-            val arcTopLeft = Offset(ringInset, ringInset)
-
-            // Split battery ring:
-            // Left arc: 126 deg -> 236 deg (sweep +110 deg) fills bottom-to-top for 0..50%
-            // Right arc: 304 deg -> 54 deg (sweep +110 deg) fills top-to-bottom for 50..100%
-            val leftStart = 126f
-            val rightStart = 304f
-            val arcSpan = 110f
-
-            drawArc(
-                color = trackColor,
-                startAngle = leftStart,
-                sweepAngle = arcSpan,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = arcSize,
-                style = Stroke(width = ringStroke, cap = StrokeCap.Round)
-            )
-            drawArc(
-                color = trackColor,
-                startAngle = rightStart,
-                sweepAngle = arcSpan,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = arcSize,
-                style = Stroke(width = ringStroke, cap = StrokeCap.Round)
-            )
-
-            val p = (batteryPct / 100f).coerceIn(0f, 1f)
-            val leftFrac = (p / 0.5f).coerceIn(0f, 1f)
-            val rightFrac = ((p - 0.5f) / 0.5f).coerceIn(0f, 1f)
-
-            if (leftFrac > 0.01f) {
-                drawArc(
-                    color = activeBatteryColor,
-                    startAngle = leftStart,
-                    sweepAngle = arcSpan * leftFrac,
-                    useCenter = false,
-                    topLeft = arcTopLeft,
-                    size = arcSize,
-                    style = Stroke(width = ringStroke, cap = StrokeCap.Round)
-                )
-            }
-            if (rightFrac > 0.01f) {
-                drawArc(
-                    color = activeBatteryColor,
-                    startAngle = rightStart,
-                    sweepAngle = arcSpan * rightFrac,
-                    useCenter = false,
-                    topLeft = arcTopLeft,
-                    size = arcSize,
-                    style = Stroke(width = ringStroke, cap = StrokeCap.Round)
-                )
-            }
-
-            // Center Wi-Fi symbol only when Wi-Fi is connected and enabled
-            if (showNetworkIcon && isWifiConnected) {
-                val wifiCy = cy + (2.8f * scale).dp.toPx()
-                val wifiDotR = (1.25f * scale).dp.toPx()
-                drawCircle(
-                    color = Color.White,
-                    radius = wifiDotR,
-                    center = Offset(cx, wifiCy)
-                )
-                val wifiStroke = (1.45f * scale).dp.toPx()
-                val r1 = (3.5f * scale).dp.toPx()
-                val r2 = (6.2f * scale).dp.toPx()
-                drawArc(
-                    color = Color.White,
-                    startAngle = 225f,
-                    sweepAngle = 90f,
-                    useCenter = false,
-                    topLeft = Offset(cx - r1, wifiCy - r1),
-                    size = Size(r1 * 2f, r1 * 2f),
-                    style = Stroke(width = wifiStroke, cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = Color.White,
-                    startAngle = 225f,
-                    sweepAngle = 90f,
-                    useCenter = false,
-                    topLeft = Offset(cx - r2, wifiCy - r2),
-                    size = Size(r2 * 2f, r2 * 2f),
-                    style = Stroke(width = wifiStroke, cap = StrokeCap.Round)
-                )
-            }
-
-            // Bottom 4 signal strength dots along the bottom arc
-            if (showSignalDots) {
-                val ringRadius = (w - ringInset * 2f) / 2f
-                val dotRadius = (1.45f * scale).dp.toPx()
-                val dotAngles = floatArrayOf(111f, 97f, 83f, 69f)
-                for (i in dotAngles.indices) {
-                    val rad = dotAngles[i] * (PI.toFloat() / 180f)
-                    val dx = cx + ringRadius * cos(rad)
-                    val dy = cy + ringRadius * sin(rad)
+        // Signal: 5 dots (Android level 1..4 -> 2..5 dots, 0 -> none)
+        if (showSignalDots) {
+            val filled = if (signalBars > 0) signalBars + 1 else 0
+            Canvas(Modifier.size((33f * scale).dp, (5f * scale).dp)) {
+                val r = size.height / 2f
+                val step = (size.width - 2f * r) / 4f
+                for (i in 0..4) {
                     drawCircle(
-                        color = if (i < signalBars) Color.White else trackColor,
-                        radius = dotRadius,
-                        center = Offset(dx, dy)
+                        color = if (i < filled) Color.White else dimColor,
+                        radius = r,
+                        center = Offset(r + i * step, r)
                     )
                 }
             }
+            Spacer(Modifier.width(gap))
         }
 
-        if (showNetworkIcon && !isWifiConnected && mobileDataLabel != null) {
+        // Wi-Fi icon, or mobile network type, or nothing
+        if (showNetworkIcon && isWifiConnected) {
+            Canvas(Modifier.size((16f * scale).dp, (12f * scale).dp)) {
+                val cx = size.width / 2f
+                val cy = size.height * 0.92f
+                val stroke = Stroke(width = size.height * 0.2f, cap = StrokeCap.Butt)
+                for (r in floatArrayOf(size.height * 0.45f, size.height * 0.79f)) {
+                    drawArc(
+                        color = Color.White,
+                        startAngle = 225f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(cx - r, cy - r),
+                        size = Size(r * 2f, r * 2f),
+                        style = stroke
+                    )
+                }
+                val dot = size.height * 0.24f
+                drawArc(
+                    color = Color.White,
+                    startAngle = 225f,
+                    sweepAngle = 90f,
+                    useCenter = true,
+                    topLeft = Offset(cx - dot, cy - dot),
+                    size = Size(dot * 2f, dot * 2f)
+                )
+            }
+            Spacer(Modifier.width(gap))
+        } else if (showNetworkIcon && mobileDataLabel != null) {
             Text(
-                text = mobileDataLabel!!,
+                text = displayLabel ?: mobileDataLabel!!,
                 color = Color.White,
-                fontSize = (8.5f * scale).sp,
-                fontWeight = FontWeight.ExtraBold,
-                lineHeight = (9f * scale).sp,
-                maxLines = 1,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .offset(y = (0.5f * scale).dp)
+                fontSize = (12f * scale).sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
+            Spacer(Modifier.width(gap))
         }
 
         if (showBatteryNumber) {
             Text(
-                text = "$batteryPct",
+                text = "$batteryPct%",
                 color = Color.White,
-                fontSize = (9.5f * scale).sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = (10f * scale).sp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .offset(y = (-1.5f * scale).dp)
+                fontSize = (12f * scale).sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
+            Spacer(Modifier.width((3f * scale).dp))
         }
+
+        // Battery: outline, proportional fill, bolt while charging
+        Canvas(Modifier.size((27f * scale).dp, (16f * scale).dp)) {
+            val u = size.width / 27f
+            val line = 1.3f * u
+            val top = 2f * u
+            val bodyW = 24f * u
+            val bodyH = 12f * u
+            drawRoundRect(
+                color = dimColor.copy(alpha = 0.6f),
+                topLeft = Offset(line / 2f, top),
+                size = Size(bodyW - line, bodyH),
+                cornerRadius = CornerRadius(3.5f * u),
+                style = Stroke(width = line)
+            )
+            drawRoundRect(
+                color = dimColor.copy(alpha = 0.6f),
+                topLeft = Offset(bodyW + 0.8f * u, top + 4f * u),
+                size = Size(1.8f * u, 4f * u),
+                cornerRadius = CornerRadius(0.9f * u)
+            )
+            if (isCharging) {
+                val bolt = Path().apply {
+                    moveTo(14f * u, 0f)
+                    lineTo(7.5f * u, 9f * u)
+                    lineTo(11.5f * u, 9f * u)
+                    lineTo(10f * u, 16f * u)
+                    lineTo(16.5f * u, 7f * u)
+                    lineTo(12.5f * u, 7f * u)
+                    close()
+                }
+                drawPath(bolt, Color.White)
+            } else {
+                val inset = 2.2f * u
+                val fill = (bodyW - 2f * inset) * (batteryPct / 100f).coerceIn(0f, 1f)
+                if (fill > 0f) {
+                    drawRoundRect(
+                        color = batteryColor,
+                        topLeft = Offset(inset, top + inset - line / 2f),
+                        size = Size(fill, bodyH - 2f * inset + line),
+                        cornerRadius = CornerRadius(1.8f * u)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun networkLabel(info: TelephonyDisplayInfo): String? {
+    val override = info.overrideNetworkType
+    if (override == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA ||
+        override == TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED
+    ) return "5G"
+    return when (info.networkType) {
+        TelephonyManager.NETWORK_TYPE_NR -> "5G"
+        TelephonyManager.NETWORK_TYPE_LTE -> "4G"
+        else -> null // fall back to readMobileDataLabel
     }
 }
 
@@ -298,7 +308,7 @@ private fun readMobileDataLabel(context: Context): String? {
 
     return when (netType) {
         TelephonyManager.NETWORK_TYPE_NR -> "5G"
-        TelephonyManager.NETWORK_TYPE_LTE -> "LTE"
+        TelephonyManager.NETWORK_TYPE_LTE -> "4G"
         TelephonyManager.NETWORK_TYPE_HSPAP,
         TelephonyManager.NETWORK_TYPE_HSPA,
         TelephonyManager.NETWORK_TYPE_HSDPA,
